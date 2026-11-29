@@ -279,7 +279,9 @@ def all_gather(
     if backend != "triton":
         raise ValueError(f"unknown backend {backend!r}; expected 'triton' or 'gluon'")
     if not (gemm_steals_comm and comm_steals_gemm and run_gemm and run_comm) or role_block:
-        raise NotImplementedError("steal / role_block / run_gemm / run_comm options are only implemented for backend='gluon'")
+        raise NotImplementedError(
+            "steal / role_block / run_gemm / run_comm options are only implemented for backend='gluon'"
+        )
 
     if mode == "fused":
         _num_wgs = num_wgs if num_wgs is not None else cu_count

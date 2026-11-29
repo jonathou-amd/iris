@@ -29,8 +29,15 @@ def main():
     p.add_argument("--check", action="store_true", help="compare C and this rank's comm_dst slice against CPU refs")
     p.add_argument("--no_gemm_steals_comm", action="store_true", help="fused: GEMM workgroups never take comm tiles")
     p.add_argument("--no_comm_steals_gemm", action="store_true", help="fused: comm workgroups never take GEMM tiles")
-    p.add_argument("--role_block", type=int, default=0, help="fused: alternate GEMM/comm workgroup ids in blocks of N (0 = contiguous split)")
-    p.add_argument("--no_comm", action="store_true", help="fused: launch no all-gather work (same grid, buffers and role map)")
+    p.add_argument(
+        "--role_block",
+        type=int,
+        default=0,
+        help="fused: alternate GEMM/comm workgroup ids in blocks of N (0 = contiguous split)",
+    )
+    p.add_argument(
+        "--no_comm", action="store_true", help="fused: launch no all-gather work (same grid, buffers and role map)"
+    )
     p.add_argument("--no_gemm", action="store_true", help="fused: launch no GEMM work")
     p.add_argument("--no_steal", action="store_true", help="both of the above")
     p.add_argument("--num_stages", type=int, default=2)
@@ -108,7 +115,9 @@ def main():
                     flush=True,
                 )
             else:
-                print(f"STEAL rank{r} OFF counters={ctr} expected={exp} {'OK' if ctr == exp else 'MISMATCH'}", flush=True)
+                print(
+                    f"STEAL rank{r} OFF counters={ctr} expected={exp} {'OK' if ctr == exp else 'MISMATCH'}", flush=True
+                )
         print(
             f"CHECK rank{r} backend={a.backend} gemm_rel_err={err:.3e} own_slice_ok={own} A_absmax={A.abs().max().item():.3f} B_absmax={B.abs().max().item():.3f} ref_absmax={ref.abs().max().item():.3f} src_absmax={src.abs().max().item():.3f}",
             flush=True,

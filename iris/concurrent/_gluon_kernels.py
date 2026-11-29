@@ -247,9 +247,9 @@ def _gemm_home(pid, num_wgs, GEMM_WGS, ROLE_BLOCK):
     GEMM_WGS workgroups are GEMM, with block 0 being GEMM. B = 16 on 256 workgroups with GEMM_WGS = 128 gives
     ids 0-15 GEMM, 16-31 comm, 32-47 GEMM, ...  (needs num_wgs % B == 0 and GEMM_WGS % B == 0).
     """
-    b = ttgl.maximum(ROLE_BLOCK, 1)          # avoid dividing by 0 on the contiguous path
-    ng = num_wgs // b                         # number of blocks
-    gg = GEMM_WGS // b                        # number of GEMM blocks
+    b = ttgl.maximum(ROLE_BLOCK, 1)  # avoid dividing by 0 on the contiguous path
+    ng = num_wgs // b  # number of blocks
+    gg = GEMM_WGS // b  # number of GEMM blocks
     g = pid // b
     # blocks that are GEMM among the first x blocks = ceil(x * gg / ng); block g is GEMM iff that count steps at g
     blocked = ((g + 1) * gg + ng - 1) // ng != (g * gg + ng - 1) // ng
