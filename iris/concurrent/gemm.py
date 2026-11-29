@@ -166,6 +166,11 @@ def all_gather(
     num_warps=8,
     tune=False,
     backend="triton",
+    gemm_steals_comm=True,
+    comm_steals_gemm=True,
+    role_block=0,
+    run_gemm=True,
+    run_comm=True,
 ):
     """Concurrent independent GEMM + all-gather.
 
@@ -192,6 +197,15 @@ def all_gather(
             (see :mod:`iris.concurrent.autotune`) and cache the winner.
         backend: ``"triton"`` (tritonblas ``tl.dot``) or ``"gluon"`` (WMMA v4 [32,64,64] via laneshared,
             the shape AM can decode; see :mod:`iris.concurrent._gluon_kernels`).
+        gemm_steals_comm: (gluon, ``mode="fused"``) GEMM-home workgroups take all-gather tiles once the GEMM queue
+            is empty. ``False`` makes them stop; they do not even grab from the comm counter.
+        comm_steals_gemm: the same for comm-home workgroups taking GEMM tiles. Both default to ``True``.
+        role_block: (gluon, fused) 0 = workgroup ids [0, gemm_wgs) are GEMM and the rest comm. B > 0 = blocks of B
+            consecutive ids alternate GEMM / comm (block 0 is GEMM), so e.g. B=16 gives ids 0-15 GEMM, 16-31 comm,
+            32-47 GEMM, ... Must divide both ``num_wgs`` and ``gemm_wgs``.
+        run_gemm / run_comm: (gluon, fused) ``False`` removes that half of the work but keeps the grid, the role map and
+            the buffers, so the remaining role runs at the same workgroup ids: a placement-matched single-role baseline.
+            Ignored for ``concurrent`` / ``gemm_only``, where no workgroup ever touches the other queue.
 
     Returns:
         ``(C, comm_dst)``.
@@ -259,10 +273,13 @@ def all_gather(
             mode, shmem, A, B, C, comm_src, comm_dst,
             gemm_wgs=_g_gemm, comm_wgs=_g_comm, num_wgs=_g_num, gemm_block=gemm_block, comm_block=comm_block,
             gemm_group_m=gemm_group_m, comm_group_m=comm_group_m, num_warps=num_warps, counters=counters,
-            streams=_streams(A.device),
+            streams=_streams(A.device), gemm_steals_comm=gemm_steals_comm, comm_steals_gemm=comm_steals_gemm,
+            role_block=role_block, run_gemm=run_gemm, run_comm=run_comm,
         )  # fmt: skip
     if backend != "triton":
         raise ValueError(f"unknown backend {backend!r}; expected 'triton' or 'gluon'")
+    if not (gemm_steals_comm and comm_steals_gemm and run_gemm and run_comm) or role_block:
+        raise NotImplementedError("steal / role_block / run_gemm / run_comm options are only implemented for backend='gluon'")
 
     if mode == "fused":
         _num_wgs = num_wgs if num_wgs is not None else cu_count

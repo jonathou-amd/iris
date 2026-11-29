@@ -27,6 +27,12 @@ def main():
     p.add_argument("--comm_block_n", type=int, default=None)
     p.add_argument("--gemm_block", type=int, nargs=3, default=None)
     p.add_argument("--check", action="store_true", help="compare C and this rank's comm_dst slice against CPU refs")
+    p.add_argument("--no_gemm_steals_comm", action="store_true", help="fused: GEMM workgroups never take comm tiles")
+    p.add_argument("--no_comm_steals_gemm", action="store_true", help="fused: comm workgroups never take GEMM tiles")
+    p.add_argument("--role_block", type=int, default=0, help="fused: alternate GEMM/comm workgroup ids in blocks of N (0 = contiguous split)")
+    p.add_argument("--no_comm", action="store_true", help="fused: launch no all-gather work (same grid, buffers and role map)")
+    p.add_argument("--no_gemm", action="store_true", help="fused: launch no GEMM work")
+    p.add_argument("--no_steal", action="store_true", help="both of the above")
     p.add_argument("--num_stages", type=int, default=2)
     p.add_argument("--heap_size", type=int, default=1 << 30)
     a = p.parse_args()
@@ -49,6 +55,11 @@ def main():
     kw = {}
     if a.backend == "gluon":
         kw["backend"] = "gluon"
+        kw["role_block"] = a.role_block
+        kw["run_comm"] = not a.no_comm
+        kw["run_gemm"] = not a.no_gemm
+        kw["gemm_steals_comm"] = not (a.no_steal or a.no_gemm_steals_comm)
+        kw["comm_steals_gemm"] = not (a.no_steal or a.no_comm_steals_gemm)
         kw["comm_block"] = (a.comm_block_m or 8, a.comm_block_n or 256)
     elif a.comm_block_m:
         kw["comm_block"] = (a.comm_block_m, a.comm_block_n)
@@ -73,8 +84,31 @@ def main():
     if a.check:
         ref = A.cpu().float() @ B.cpu().float()
         err = (C.cpu().float() - ref).abs().max().item() / max(ref.abs().max().item(), 1e-6)
+        if a.no_gemm:
+            err = 0.0  # no GEMM work was launched; C is untouched
         r = shmem.get_rank()
-        own = True if a.mode == "gemm_only" else torch.equal(dst[r * a.comm_m : (r + 1) * a.comm_m].cpu(), src.cpu())
+        own = True
+        if not (a.mode == "gemm_only" or a.no_comm):
+            own = torch.equal(dst[r * a.comm_m : (r + 1) * a.comm_m].cpu(), src.cpu())
+        if a.mode == "fused" and a.backend == "gluon":
+            # counters[0] / [1] = total grabs on the GEMM / comm queue (the last grab of every worker fails).
+            ctr = cg._counters(A.device)[:2].cpu().tolist()
+            gm_, gn_, _ = kw.get("gemm_block", (256, 64, 64))
+            cm_, cn_ = kw.get("comm_block", (8, 256))
+            g_tot = -(-a.gemm_m // gm_) * -(-a.gemm_n // gn_)
+            c_tot = -(-a.comm_m // cm_) * -(-a.comm_n // cn_)
+            g_home, c_home = a.gemm_wgs, a.gemm_wgs + a.comm_wgs - a.gemm_wgs
+            g_tot = g_tot if kw["run_gemm"] else 0
+            c_tot = c_tot if kw["run_comm"] else 0
+            exp = [g_tot + g_home, c_tot + c_home]
+            if kw["gemm_steals_comm"] or kw["comm_steals_gemm"]:
+                print(
+                    f"STEAL rank{r} gemm_steals_comm={kw['gemm_steals_comm']} comm_steals_gemm={kw['comm_steals_gemm']} "
+                    f"counters={ctr} (no-steal would be {exp})",
+                    flush=True,
+                )
+            else:
+                print(f"STEAL rank{r} OFF counters={ctr} expected={exp} {'OK' if ctr == exp else 'MISMATCH'}", flush=True)
         print(
             f"CHECK rank{r} backend={a.backend} gemm_rel_err={err:.3e} own_slice_ok={own} A_absmax={A.abs().max().item():.3f} B_absmax={B.abs().max().item():.3f} ref_absmax={ref.abs().max().item():.3f} src_absmax={src.abs().max().item():.3f}",
             flush=True,

@@ -239,6 +239,24 @@ def _all_gather_tile(
 
 
 @gluon.jit
+def _gemm_home(pid, num_wgs, GEMM_WGS, ROLE_BLOCK):
+    """Is workgroup ``pid`` a GEMM-home workgroup?
+
+    ``ROLE_BLOCK == 0``: contiguous split, ids [0, GEMM_WGS) are GEMM (and the rest comm).
+    ``ROLE_BLOCK == B > 0``: ids are grouped in blocks of B; blocks alternate GEMM / comm, spread evenly so exactly
+    GEMM_WGS workgroups are GEMM, with block 0 being GEMM. B = 16 on 256 workgroups with GEMM_WGS = 128 gives
+    ids 0-15 GEMM, 16-31 comm, 32-47 GEMM, ...  (needs num_wgs % B == 0 and GEMM_WGS % B == 0).
+    """
+    b = ttgl.maximum(ROLE_BLOCK, 1)          # avoid dividing by 0 on the contiguous path
+    ng = num_wgs // b                         # number of blocks
+    gg = GEMM_WGS // b                        # number of GEMM blocks
+    g = pid // b
+    # blocks that are GEMM among the first x blocks = ceil(x * gg / ng); block g is GEMM iff that count steps at g
+    blocked = ((g + 1) * gg + ng - 1) // ng != (g * gg + ng - 1) // ng
+    return (pid < GEMM_WGS) if ROLE_BLOCK == 0 else blocked
+
+
+@gluon.jit(do_not_specialize=["GEMM_STEALS_COMM", "COMM_STEALS_GEMM", "ROLE_BLOCK"])
 def fused_ws_gemm_all_gather(
     IrisDeviceCtx: ttgl.constexpr,
     context_tensor,
@@ -280,6 +298,9 @@ def fused_ws_gemm_all_gather(
     WARPS_PER_CTA: ttgl.constexpr,
     GEMM_EVEN: ttgl.constexpr,
     COMM_EVEN: ttgl.constexpr,
+    GEMM_STEALS_COMM,
+    COMM_STEALS_GEMM,
+    ROLE_BLOCK,
 ):
     ctx = IrisDeviceCtx.initialize(context_tensor)
     heap_bases = ctx.heap_bases
@@ -303,24 +324,28 @@ def fused_ws_gemm_all_gather(
     # Two stages: drain the home queue, then steal from the other one. Written as ONE loop with a runtime
     # queue choice so each tile function is inlined exactly once -- two inlined copies of the GEMM tile hang
     # the emulator with the all-M warp layout.
-    gemm_home = pid < GEMM_WGS
+    gemm_home = _gemm_home(pid, ttgl.num_programs(0), GEMM_WGS, ROLE_BLOCK)
     comm_counter = gemm_counter + 1  # counters[0] = gemm queue, counters[1] = comm queue (same int32 tensor)
+    # Runtime flags (do_not_specialize, so one shader serves every setting): may this role take work from the
+    # other queue once its home queue is empty?  When it may not, it must not even grab a counter value.
+    steal_ok = GEMM_STEALS_COMM if gemm_home else COMM_STEALS_GEMM
     for stage in range(2):
-        is_gemm = gemm_home == (stage == 0)
-        counter = gemm_counter if is_gemm else comm_counter
-        total = GEMM_TOTAL_TILES if is_gemm else COMM_TOTAL_TILES
-        idx = _grab(counter, WARPS_PER_CTA)
-        while idx < total:
-            if is_gemm:
-                _gemm_tile(idx, A, B, C, M, N, K, stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,
-                           gemm_num_pid_n, lsmem_a, lsmem_b, lsmem_acc,
-                           GEMM_BLOCK_M, GEMM_BLOCK_N, GEMM_BLOCK_K, GEMM_GROUP_M, INSTR_SHAPE_K, GEMM_EVEN,
-                           WARPS_PER_CTA, BLOCKED_C)  # fmt: skip
-            else:
-                _all_gather_tile(idx, heap_bases, local_base, comm_src, comm_dst, Mc, Nc, stride_sm, stride_sn,
-                                 stride_dm, stride_dn, comm_num_pid_n, COMM_BLOCK_M, COMM_BLOCK_N, COMM_GROUP_M,
-                                 cur_rank, world_size, WARPS_PER_CTA, COMM_EVEN)  # fmt: skip
+        if (stage == 0) | (steal_ok != 0):
+            is_gemm = gemm_home == (stage == 0)
+            counter = gemm_counter if is_gemm else comm_counter
+            total = GEMM_TOTAL_TILES if is_gemm else COMM_TOTAL_TILES
             idx = _grab(counter, WARPS_PER_CTA)
+            while idx < total:
+                if is_gemm:
+                    _gemm_tile(idx, A, B, C, M, N, K, stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,
+                               gemm_num_pid_n, lsmem_a, lsmem_b, lsmem_acc,
+                               GEMM_BLOCK_M, GEMM_BLOCK_N, GEMM_BLOCK_K, GEMM_GROUP_M, INSTR_SHAPE_K, GEMM_EVEN,
+                               WARPS_PER_CTA, BLOCKED_C)  # fmt: skip
+                else:
+                    _all_gather_tile(idx, heap_bases, local_base, comm_src, comm_dst, Mc, Nc, stride_sm, stride_sn,
+                                     stride_dm, stride_dn, comm_num_pid_n, COMM_BLOCK_M, COMM_BLOCK_N, COMM_GROUP_M,
+                                     cur_rank, world_size, WARPS_PER_CTA, COMM_EVEN)  # fmt: skip
+                idx = _grab(counter, WARPS_PER_CTA)
 
 
 @gluon.jit
@@ -421,7 +446,8 @@ def check_gluon_args(A, gemm_block, comm_block, num_warps):
 
 def launch(
     mode, shmem, A, B, C, comm_src, comm_dst, *, gemm_wgs, comm_wgs, num_wgs, gemm_block, comm_block,
-    gemm_group_m, comm_group_m, num_warps, counters, streams,
+    gemm_group_m, comm_group_m, num_warps, counters, streams, gemm_steals_comm=True, comm_steals_gemm=True,
+    role_block=0, run_gemm=True, run_comm=True,
 ):  # fmt: skip
     """Launch the Gluon kernels. ``counters``: int32[2+] zeroed here; ``streams``: (gemm_stream, comm_stream)."""
     rank = shmem.get_rank()
@@ -434,6 +460,11 @@ def launch(
     cm, cn = comm_block
     gemm_total = triton.cdiv(M, gm) * triton.cdiv(N, gn)
     comm_total = triton.cdiv(Mc, cm) * triton.cdiv(Nc, cn)
+    if mode == "fused":
+        # Drop one half of the work but keep the grid, the role map and the buffers: the workgroups of the removed
+        # role launch, find an empty queue and exit. Gives a placement-matched single-role baseline.
+        gemm_total = gemm_total if run_gemm else 0
+        comm_total = comm_total if run_comm else 0
     gemm_counter, comm_counter = counters[0:1], counters[1:2]
     gemm_even = M % gm == 0 and N % gn == 0 and K % gk == 0
     comm_even = Mc % cm == 0 and Nc % cn == 0
@@ -443,6 +474,15 @@ def launch(
     comm_args = (comm_src, comm_dst, Mc, Nc, comm_src.stride(0), comm_src.stride(1), comm_dst.stride(0),
                  comm_dst.stride(1))  # fmt: skip
 
+    if mode == "fused" and role_block:
+        if role_block < 0 or num_wgs % role_block or gemm_wgs % role_block:
+            raise ValueError(f"role_block={role_block} must divide both num_wgs={num_wgs} and gemm_wgs={gemm_wgs}")
+    if mode == "fused" and not (gemm_steals_comm and comm_steals_gemm):
+        gemm_home, comm_home = gemm_wgs, num_wgs - gemm_wgs
+        if comm_total and comm_home == 0 and not gemm_steals_comm:
+            raise ValueError("no comm-home workgroups and gemm_steals_comm=False: the all-gather would never run")
+        if gemm_total and gemm_home == 0 and not comm_steals_gemm:
+            raise ValueError("no GEMM-home workgroups and comm_steals_gemm=False: the GEMM would never run")
     if mode == "gemm_only":
         # Baseline: the same ws_gemm kernel/grid/tile/buffers, with no all-gather launched (comm_dst stays zero).
         ws_gemm[(gemm_wgs,)](*gemm_args, gemm_counter, gemm_total, gm, gn, gk, gemm_group_m, 64, num_warps,
@@ -452,7 +492,8 @@ def launch(
         fused_ws_gemm_all_gather[(num_wgs,)](
             IrisDeviceCtx, context_tensor, *gemm_args, *comm_args, gemm_counter, comm_counter,
             gemm_total, comm_total, gemm_wgs, gm, gn, gk, gemm_group_m, cm, cn, comm_group_m, 64,
-            rank, world_size, num_warps, gemm_even, comm_even, num_warps=num_warps,
+            rank, world_size, num_warps, gemm_even, comm_even, int(gemm_steals_comm), int(comm_steals_gemm),
+            int(role_block), num_warps=num_warps,
         )  # fmt: skip
     else:
         gemm_stream, comm_stream = streams
