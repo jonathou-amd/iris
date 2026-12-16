@@ -140,7 +140,18 @@ def scalein_allgather(
 
 
 def launch_scalein_allgather(
-    comm_src, comm_dst, heap_bases, *, wgs_per_ag, comm_block, group_m=8, num_warps=4, phys_rank=0, wg_wave=None, order=0, only_gpu0=False
+    comm_src,
+    comm_dst,
+    heap_bases,
+    *,
+    wgs_per_ag,
+    comm_block,
+    group_m=8,
+    num_warps=4,
+    phys_rank=0,
+    wg_wave=None,
+    order=0,
+    only_gpu0=False,
 ):
     """Launch the Triton logical all-gathers. ``heap_bases``: int64 device tensor, one base per logical rank."""
     world_size = heap_bases.numel()

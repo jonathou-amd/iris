@@ -14,7 +14,10 @@ import iris
 import iris.concurrent.gemm as cg
 
 
-_ORDER = {"stagger": 0, "wg": 1}  # allgather: 0 = every WG of a logical rank writes r, r+1, ...; reducescatter: 0 = reads r, r+1, ...
+_ORDER = {
+    "stagger": 0,
+    "wg": 1,
+}  # allgather: 0 = every WG of a logical rank writes r, r+1, ...; reducescatter: 0 = reads r, r+1, ...
 
 
 def run_scalein_allgather(a):
@@ -65,7 +68,9 @@ def run_scalein_allgather(a):
         ok = all(torch.equal(d[k * Mc : (k + 1) * Mc], srcs[0].cpu()) for k in range(ws))
     else:  # real layout: every heap's output block j must equal logical rank j's source (peer writes land in-process)
         ss = [s.cpu() for s in srcs]
-        if a.gpu0_only:  # only logical GPU 0 sends: every heap's output block 0 holds shard 0, all other blocks stay zero
+        if (
+            a.gpu0_only
+        ):  # only logical GPU 0 sends: every heap's output block 0 holds shard 0, all other blocks stay zero
             ok = all(
                 torch.equal(dsts[k].cpu()[:Mc], ss[0]) and bool((dsts[k].cpu()[Mc:] == 0).all()) for k in range(ws)
             )
@@ -149,7 +154,11 @@ def run_scalein_reducescatter(a):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["fused", "concurrent", "gemm_only", "scalein_allgather", "scalein_reducescatter"], required=True)
+    p.add_argument(
+        "--mode",
+        choices=["fused", "concurrent", "gemm_only", "scalein_allgather", "scalein_reducescatter"],
+        required=True,
+    )
     p.add_argument("--wgs_per_ag", type=int, default=64, help="allgather: workgroups per logical all-gather")
     p.add_argument(
         "--wg_wave",
@@ -171,7 +180,9 @@ def main():
         action="store_true",
         help="scalein: only logical GPU 0 does work; the grid is unchanged and workgroups of the other logical GPUs exit at once",
     )
-    p.add_argument("--rs_dist", type=int, choices=[0, 1], default=1, help="reducescatter: 0 = strided tiles, 1 = contiguous block")
+    p.add_argument(
+        "--rs_dist", type=int, choices=[0, 1], default=1, help="reducescatter: 0 = strided tiles, 1 = contiguous block"
+    )
     p.add_argument("--group_m", type=int, default=4, help="reducescatter: tile swizzle group size (iris default 4)")
     p.add_argument(
         "--selfcheck",
