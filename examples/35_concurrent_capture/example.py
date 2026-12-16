@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Capture driver: independent GEMM + all-gather via iris.concurrent.gemm.all_gather (default tritonblas GEMM), or
-``--mode ag4``: several logical all-gathers (one heap each, no GEMM) in one dispatch on one GPU."""
+``--mode scalein_allgather`` / ``--mode scalein_reducescatter``: several logical all-gathers / reduce-scatters (one heap each, no GEMM) in one
+dispatch on one GPU."""
 
 import argparse
 import os
@@ -13,8 +14,11 @@ import iris
 import iris.concurrent.gemm as cg
 
 
-def run_ag4(a):
-    """ONE process, ``a.logical`` logical all-gathers in one dispatch (no GEMM); see iris.concurrent._triton_ag4.
+_ORDER = {"stagger": 0, "wg": 1}  # allgather: 0 = every WG of a logical rank writes r, r+1, ...; reducescatter: 0 = reads r, r+1, ...
+
+
+def run_scalein_allgather(a):
+    """ONE process, ``a.logical`` logical all-gathers in one dispatch (no GEMM); see iris.concurrent._scalein_allgather.
 
     Each logical rank owns its own heap (a separate ``a.heap_size`` allocation) holding its source block and its
     gathered output at the same offsets. Group ``r`` reads heap ``r`` and writes row block ``r`` of every heap's output.
@@ -41,9 +45,9 @@ def run_ag4(a):
     bases = bases.to("cuda")
     torch.cuda.synchronize()
     cm, cn = a.comm_block_m or 8, a.comm_block_n or 256
-    from iris.concurrent._triton_ag4 import launch_ag4_triton
+    from iris.concurrent._scalein_allgather import launch_scalein_allgather
 
-    launch_ag4_triton(
+    launch_scalein_allgather(
         srcs[0],
         dsts[0],
         bases,
@@ -51,33 +55,128 @@ def run_ag4(a):
         comm_block=(cm, cn),
         num_warps=a.num_warps,
         wg_wave=a.wg_wave,
+        order=_ORDER[a.order or "stagger"],
+        only_gpu0=a.gpu0_only,
     )
     torch.cuda.synchronize()
-    msg = f"AG4 logical={ws} wgs_per_ag={a.wgs_per_ag} wg_wave={a.wg_wave} heap_bases={[hex(b) for b in ptrs]}"
+    msg = f"SCALEIN_ALLGATHER gpu0_only={a.gpu0_only} logical={ws} wgs_per_ag={a.wgs_per_ag} wg_wave={a.wg_wave} order={a.order or 'stagger'} heap_bases={[hex(b) for b in ptrs]}"
     if a.selfcheck:  # every logical rank aliases heap 0: its output holds the source of logical rank 0 in every block
         d = dsts[0].cpu()
         ok = all(torch.equal(d[k * Mc : (k + 1) * Mc], srcs[0].cpu()) for k in range(ws))
     else:  # real layout: every heap's output block j must equal logical rank j's source (peer writes land in-process)
         ss = [s.cpu() for s in srcs]
-        ok = all(torch.equal(dsts[k].cpu()[j * Mc : (j + 1) * Mc], ss[j]) for k in range(ws) for j in range(ws))
+        if a.gpu0_only:  # only logical GPU 0 sends: every heap's output block 0 holds shard 0, all other blocks stay zero
+            ok = all(
+                torch.equal(dsts[k].cpu()[:Mc], ss[0]) and bool((dsts[k].cpu()[Mc:] == 0).all()) for k in range(ws)
+            )
+        else:
+            ok = all(torch.equal(dsts[k].cpu()[j * Mc : (j + 1) * Mc], ss[j]) for k in range(ws) for j in range(ws))
     print(msg + f" gather_ok={ok}", flush=True)
+
+
+def run_scalein_reducescatter(a):
+    """ONE process, ``a.logical`` logical reduce-scatters in one dispatch (no GEMM); see iris.concurrent._scalein_reducescatter.
+
+    Each logical rank owns its own heap holding its full ``comm_m x comm_n`` input and its output (same shape) at the
+    same offsets. Logical rank ``r`` pulls its assigned tiles from every heap, sums them in fp32 and stores the result
+    into its own heap's output; tiles it does not own stay zero. The N-rank ``heap_bases.json`` is written here.
+    """
+    import json
+
+    torch.cuda.set_device(0)
+    dt, ws, Mc, Nc = (torch.float32 if a.dtype == "fp32" else torch.float16), a.logical, a.comm_m, a.comm_n
+    mat_bytes = Mc * Nc * torch.empty(0, dtype=dt).element_size()
+    if 2 * mat_bytes > a.heap_size:
+        raise ValueError("heap_size too small for input + output")
+    heaps = [torch.zeros(a.heap_size, dtype=torch.uint8, device="cuda") for _ in range(ws)]
+    srcs = [h[:mat_bytes].view(dt).view(Mc, Nc) for h in heaps]
+    dsts = [h[mat_bytes : 2 * mat_bytes].view(dt).view(Mc, Nc) for h in heaps]
+    for k in range(ws):
+        srcs[k].copy_(torch.randn(Mc, Nc, generator=torch.Generator().manual_seed(77 + k)).to(dt))
+    ptrs = [h.data_ptr() for h in heaps]
+    prefix = os.environ.get("IRIS_HEAP_BASES_PREFIX", "iris")
+    with open(f"{prefix}_rank_0_heap_bases.json", "w") as f:
+        json.dump({"rank": 0, "num_ranks": ws, "heap_bases": [hex(b) for b in ptrs]}, f, indent=2)
+    bases = torch.tensor(np.array(ptrs, dtype=np.int64), device="cpu").to("cuda")
+    torch.cuda.synchronize()
+    cm, cn = a.comm_block_m or 8, a.comm_block_n or 256
+    from iris.concurrent._scalein_reducescatter import launch_scalein_reducescatter
+
+    launch_scalein_reducescatter(
+        srcs[0],
+        dsts[0],
+        bases,
+        wgs_per_rs=a.wgs_per_ag,
+        comm_block=(cm, cn),
+        group_m=a.group_m,
+        distribution=a.rs_dist,
+        num_warps=a.num_warps,
+        wg_wave=a.wg_wave,
+        order=_ORDER[a.order or "wg"],
+        only_gpu0=a.gpu0_only,
+    )
+    torch.cuda.synchronize()
+    msg = (
+        f"SCALEIN_REDUCESCATTER gpu0_only={a.gpu0_only} logical={ws} wgs_per_rs={a.wgs_per_ag} wg_wave={a.wg_wave} order={a.order or 'wg'} dist={a.rs_dist} "
+        f"heap_bases={[hex(b) for b in ptrs]}"
+    )
+    # Expected: owner tile map from the kernel's tile-id -> (pid_m, pid_n) swizzle and rank assignment.
+    npm, npn = Mc // cm, Nc // cn
+    total = npm * npn
+    tpr = -(-total // ws)
+    owner = torch.full((npm, npn), -1, dtype=torch.int64)
+    for r in range(ws):
+        ids = range(r, total, ws) if a.rs_dist == 0 else range(r * tpr, min((r + 1) * tpr, total))
+        for t in ids:
+            npg = a.group_m * npn
+            first_m = (t // npg) * a.group_m
+            gsm = min(npm - first_m, a.group_m)
+            owner[first_m + (t % npg) % gsm, (t % npg) // gsm] = r
+    owner_el = owner.repeat_interleave(cm, 0).repeat_interleave(cn, 1)
+    ref = sum(s.cpu().float() for s in srcs)
+    ok = bool((owner >= 0).all())
+    max_err = 0.0
+    for r in range(ws):
+        d = dsts[r].cpu().float()
+        mine = owner_el == r
+        if a.gpu0_only and r != 0:  # only logical GPU 0 reduces: the other outputs stay zero
+            ok &= bool((d == 0).all())
+            continue
+        ok &= bool(torch.allclose(d[mine], ref[mine], rtol=1e-4, atol=1e-4)) and bool((d[~mine] == 0).all())
+        max_err = max(max_err, (d[mine] - ref[mine]).abs().max().item())
+    print(msg + f" max_abs_err={max_err:.3e} reduce_ok={ok}", flush=True)
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=["fused", "concurrent", "gemm_only", "ag4"], required=True)
-    p.add_argument("--wgs_per_ag", type=int, default=64, help="ag4: workgroups per logical all-gather")
+    p.add_argument("--mode", choices=["fused", "concurrent", "gemm_only", "scalein_allgather", "scalein_reducescatter"], required=True)
+    p.add_argument("--wgs_per_ag", type=int, default=64, help="allgather: workgroups per logical all-gather")
     p.add_argument(
         "--wg_wave",
         type=int,
         default=64,
-        help="ag4 (triton): workgroups per logical all-gather per dispatch wave; ids are interleaved across logical "
+        help="allgather (triton): workgroups per logical all-gather per dispatch wave; ids are interleaved across logical "
         "GPUs in waves of logical*wg_wave (>= wgs_per_ag: contiguous)",
     )
     p.add_argument(
+        "--order",
+        choices=["stagger", "wg"],
+        default=None,
+        help="scalein destination (allgather) or source (reducescatter) heap order. stagger: every workgroup of logical rank r goes "
+        "r, r+1, r+2, r+3. wg: workgroup lpid starts at lpid %% logical, then +1, +2, +3. Default: stagger for allgather, "
+        "wg for reducescatter (the Iris reduce-scatter behaviour)",
+    )
+    p.add_argument(
+        "--gpu0_only",
+        action="store_true",
+        help="scalein: only logical GPU 0 does work; the grid is unchanged and workgroups of the other logical GPUs exit at once",
+    )
+    p.add_argument("--rs_dist", type=int, choices=[0, 1], default=1, help="reducescatter: 0 = strided tiles, 1 = contiguous block")
+    p.add_argument("--group_m", type=int, default=4, help="reducescatter: tile swizzle group size (iris default 4)")
+    p.add_argument(
         "--selfcheck",
         action="store_true",
-        help="ag4: point every logical heap base at the local heap and check comm_dst (tile arithmetic)",
+        help="allgather: point every logical heap base at the local heap and check comm_dst (tile arithmetic)",
     )
     p.add_argument("--gemm_m", type=int, default=512)
     p.add_argument("--gemm_n", type=int, default=256)
@@ -107,13 +206,17 @@ def main():
     p.add_argument("--no_steal", action="store_true", help="both of the above")
     p.add_argument("--num_stages", type=int, default=2)
     p.add_argument("--heap_size", type=int, default=1 << 30)
-    p.add_argument("--dtype", choices=["fp16", "fp32"], default="fp16", help="ag4: element type")
-    p.add_argument("--logical", type=int, default=4, help="ag4: number of logical all-gathers / heaps")
+    p.add_argument("--dtype", choices=["fp16", "fp32"], default="fp16", help="allgather: element type")
+    p.add_argument("--logical", type=int, default=4, help="allgather: number of logical all-gathers / heaps")
     a = p.parse_args()
 
-    if a.mode == "ag4":
-        a.heap_size = min(a.heap_size, 512 << 20)  # one heap (<= 512 MiB) per logical rank
-        run_ag4(a)
+    if a.mode == "scalein_allgather":
+        a.heap_size = min(a.heap_size, 1 << 30)  # one heap (<= 1 GiB) per logical rank
+        run_scalein_allgather(a)
+        return
+    if a.mode == "scalein_reducescatter":
+        a.heap_size = min(a.heap_size, 2 << 30)  # one heap (<= 2 GiB) per logical rank
+        run_scalein_reducescatter(a)
         return
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
     dist.init_process_group(backend="gloo")
